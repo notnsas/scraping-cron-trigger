@@ -1,0 +1,113 @@
+name: Scrape YouTube Trends Trigger
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_jitter:
+        description: "Enable random jitter (0-300s) before scraping"
+        required: false
+        default: false
+        type: boolean
+      top_n_trends:
+        description: "Jumlah topik trending Google Trends"
+        required: false
+        default: "5"
+        type: string
+      videos_per_trend:
+        description: "Jumlah video YouTube per topik"
+        required: false
+        default: "2"
+        type: string
+      comments_per_video:
+        description: "Jumlah komentar teratas per video"
+        required: false
+        default: "10"
+        type: string
+      geo:
+        description: "Kode negara Google Trends"
+        required: false
+        default: "ID"
+        type: string
+      languages:
+        description: "Prioritas bahasa transkrip (dipisah koma)"
+        required: false
+        default: "id,en"
+        type: string
+      include_transcript:
+        description: "Ambil transkrip video jika tersedia"
+        required: false
+        default: true
+        type: boolean
+      query:
+        description: "Kata kunci manual (opsional, mengabaikan Google Trends)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  scrape-youtube-trends:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Random jitter
+        if: inputs.use_jitter == true || inputs.use_jitter == 'true'
+        shell: bash
+        run: |
+          DELAY=$((RANDOM % 301))
+          echo "Sleeping ${DELAY}s before triggering YouTube trends scrape..."
+          sleep "${DELAY}"
+
+      - name: Login & Trigger YouTube Trends Scraping
+        env:
+          LOGIN_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
+          LOGIN_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+          TOP_N_TRENDS: ${{ inputs.top_n_trends }}
+          VIDEOS_PER_TREND: ${{ inputs.videos_per_trend }}
+          COMMENTS_PER_VIDEO: ${{ inputs.comments_per_video }}
+          GEO: ${{ inputs.geo }}
+          LANGUAGES: ${{ inputs.languages }}
+          INCLUDE_TRANSCRIPT: ${{ inputs.include_transcript }}
+          MANUAL_QUERY: ${{ inputs.query }}
+        run: |
+          LOGIN_RESPONSE=$(curl -sS -X POST "https://scraping-monitoring.onrender.com/auth/login" \
+            -H "Content-Type: application/json" \
+            -d "{\"email\": \"$LOGIN_EMAIL\", \"password\": \"$LOGIN_PASSWORD\"}")
+
+          BEARER_TOKEN=$(echo "$LOGIN_RESPONSE" | jq -r '.session.access_token // empty')
+
+          if [ -z "$BEARER_TOKEN" ]; then
+            echo "Login gagal! Response: $LOGIN_RESPONSE"
+            exit 1
+          fi
+
+          echo "Login berhasil! Mulai hit /youtube/trends..."
+
+          QUERY_STRING=$(jq -rn \
+            --arg top_n "${TOP_N_TRENDS:-5}" \
+            --arg vpt "${VIDEOS_PER_TREND:-2}" \
+            --arg cpv "${COMMENTS_PER_VIDEO:-10}" \
+            --arg geo "${GEO:-ID}" \
+            --arg langs "${LANGUAGES:-id,en}" \
+            --arg inc_tr "${INCLUDE_TRANSCRIPT:-true}" \
+            --arg q "${MANUAL_QUERY:-}" \
+            '([
+              "top_n_trends=\($top_n | @uri)",
+              "videos_per_trend=\($vpt | @uri)",
+              "comments_per_video=\($cpv | @uri)",
+              "geo=\($geo | @uri)",
+              "languages=\($langs | @uri)",
+              "include_transcript=\($inc_tr | @uri)"
+            ] + (if $q != "" then ["query=\($q | @uri)"] else [] end)) | join("&")')
+
+          URL="https://scraping-monitoring.onrender.com/youtube/trends?${QUERY_STRING}"
+
+          SCRAPE_RESPONSE=$(curl --fail-with-body -sS --max-time 300 -X POST "$URL" \
+            -H "Authorization: Bearer $BEARER_TOKEN")
+
+          echo "=== HASIL SCRAPING YOUTUBE TRENDS ==="
+          echo "$SCRAPE_RESPONSE" | jq '{
+            trends,
+            total_videos,
+            total_comments,
+            total_cleaned_comments,
+            sample_videos: ((.videos // [])[0:2] | map({video_id, trend_query, title, channel, views}))
+          }'
