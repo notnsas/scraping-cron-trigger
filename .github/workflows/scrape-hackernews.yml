@@ -1,0 +1,86 @@
+name: Scrape Hacker News Trends Trigger
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_jitter:
+        description: "Enable random jitter (0-300s) before scraping"
+        required: false
+        default: false
+        type: boolean
+      feed:
+        description: "Feed Hacker News"
+        required: false
+        default: "topstories"
+        type: choice
+        options:
+          - topstories
+          - beststories
+          - newstories
+      top_n_stories:
+        description: "Jumlah story teratas"
+        required: false
+        default: "5"
+        type: string
+      comments_per_story:
+        description: "Jumlah komentar top-level per story"
+        required: false
+        default: "10"
+        type: string
+
+jobs:
+  scrape-hackernews-trends:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Random jitter
+        if: inputs.use_jitter == true || inputs.use_jitter == 'true'
+        shell: bash
+        run: |
+          DELAY=$((RANDOM % 301))
+          echo "Sleeping ${DELAY}s before triggering Hacker News trends scrape..."
+          sleep "${DELAY}"
+
+      - name: Login & Trigger Hacker News Trends Scraping
+        env:
+          LOGIN_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
+          LOGIN_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+          HN_FEED: ${{ inputs.feed }}
+          TOP_N_STORIES: ${{ inputs.top_n_stories }}
+          COMMENTS_PER_STORY: ${{ inputs.comments_per_story }}
+        run: |
+          LOGIN_RESPONSE=$(curl -sS -X POST "https://scraping-monitoring.onrender.com/auth/login" \
+            -H "Content-Type: application/json" \
+            -d "{\"email\": \"$LOGIN_EMAIL\", \"password\": \"$LOGIN_PASSWORD\"}")
+
+          BEARER_TOKEN=$(echo "$LOGIN_RESPONSE" | jq -r '.session.access_token // empty')
+
+          if [ -z "$BEARER_TOKEN" ]; then
+            echo "Login gagal! Response: $LOGIN_RESPONSE"
+            exit 1
+          fi
+
+          echo "Login berhasil! Mulai hit /hackernews/trends..."
+
+          QUERY_STRING=$(jq -rn \
+            --arg feed "${HN_FEED:-topstories}" \
+            --arg top_n "${TOP_N_STORIES:-5}" \
+            --arg cps "${COMMENTS_PER_STORY:-10}" \
+            '[
+              "feed=\($feed | @uri)",
+              "top_n_stories=\($top_n | @uri)",
+              "comments_per_story=\($cps | @uri)"
+            ] | join("&")')
+
+          URL="https://scraping-monitoring.onrender.com/hackernews/trends?${QUERY_STRING}"
+
+          SCRAPE_RESPONSE=$(curl --fail-with-body -sS --max-time 300 -X POST "$URL" \
+            -H "Authorization: Bearer $BEARER_TOKEN")
+
+          echo "=== HASIL SCRAPING HACKER NEWS TRENDS ==="
+          echo "$SCRAPE_RESPONSE" | jq '{
+            feed,
+            total_stories,
+            total_comments,
+            total_cleaned_comments,
+            sample_stories: ((.stories // [])[0:2] | map({story_id, title, score, descendants}))
+          }'
