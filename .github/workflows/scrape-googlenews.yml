@@ -1,0 +1,163 @@
+name: Scrape Google News Trends Trigger
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_jitter:
+        description: "Enable random jitter (0-300s) before scraping"
+        required: false
+        default: false
+        type: boolean
+      mode:
+        description: "Sumber berita Google News"
+        required: false
+        default: "top"
+        type: choice
+        options:
+          - top
+          - topic
+          - trends
+      topic:
+        description: "Nama topik saat mode='topic' (mis. TECHNOLOGY, BUSINESS, WORLD)"
+        required: false
+        default: ""
+        type: string
+      query:
+        description: "Kata kunci manual (opsional, mengabaikan mode)"
+        required: false
+        default: ""
+        type: string
+      hl:
+        description: "Kode bahasa RSS"
+        required: false
+        default: "id"
+        type: string
+      gl:
+        description: "Kode negara RSS"
+        required: false
+        default: "ID"
+        type: string
+      limit:
+        description: "Maksimal artikel (mode top/topic/search)"
+        required: false
+        default: "20"
+        type: string
+      top_n_trends:
+        description: "Jumlah topik Google Trends (mode='trends')"
+        required: false
+        default: "5"
+        type: string
+      articles_per_trend:
+        description: "Jumlah artikel per topik (mode='trends')"
+        required: false
+        default: "5"
+        type: string
+      when:
+        description: "Filter waktu pencarian (mis. 1d, 7d, 12h)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  scrape-googlenews-trends:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Random jitter
+        if: inputs.use_jitter == true || inputs.use_jitter == 'true'
+        shell: bash
+        run: |
+          DELAY=$((RANDOM % 301))
+          echo "Sleeping ${DELAY}s before triggering Google News trends scrape..."
+          sleep "${DELAY}"
+
+      - name: Login & Trigger Google News Trends Scraping
+        shell: bash
+        env:
+          LOGIN_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
+          LOGIN_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+          GN_MODE: ${{ inputs.mode }}
+          GN_TOPIC: ${{ inputs.topic }}
+          GN_QUERY: ${{ inputs.query }}
+          GN_HL: ${{ inputs.hl }}
+          GN_GL: ${{ inputs.gl }}
+          GN_LIMIT: ${{ inputs.limit }}
+          GN_TOP_N_TRENDS: ${{ inputs.top_n_trends }}
+          GN_ARTICLES_PER_TREND: ${{ inputs.articles_per_trend }}
+          GN_WHEN: ${{ inputs.when }}
+        run: |
+          LOGIN_PAYLOAD=$(jq -n --arg email "$LOGIN_EMAIL" --arg password "$LOGIN_PASSWORD" '{email: $email, password: $password}')
+          BEARER_TOKEN=""
+          MAX_ATTEMPTS=4
+          BACKOFFS=(20 40 60)
+
+          for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
+            BODY_FILE=$(mktemp)
+            HTTP_CODE=$(curl -sS --max-time 90 -o "$BODY_FILE" -w "%{http_code}" \
+              -X POST "https://scraping-monitoring.onrender.com/auth/login" \
+              -H "Content-Type: application/json" \
+              -d "$LOGIN_PAYLOAD") || HTTP_CODE="000"
+            LOGIN_RESPONSE=$(cat "$BODY_FILE")
+            rm -f "$BODY_FILE"
+
+            if [ "$HTTP_CODE" = "200" ]; then
+              BEARER_TOKEN=$(echo "$LOGIN_RESPONSE" | jq -r '.session.access_token // empty' 2>/dev/null || true)
+              if [ -n "$BEARER_TOKEN" ]; then
+                break
+              fi
+            fi
+
+            echo "Login percobaan ${ATTEMPT}/${MAX_ATTEMPTS} gagal (HTTP ${HTTP_CODE}): ${LOGIN_RESPONSE}"
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && [[ "$HTTP_CODE" =~ ^(000|429|502|503|504)$ ]]; then
+              WAIT_SECS=${BACKOFFS[$((ATTEMPT - 1))]}
+              echo "Render sedang bangun / rate-limited, menunggu ${WAIT_SECS}s sebelum mencoba lagi..."
+              sleep "$WAIT_SECS"
+            else
+              break
+            fi
+          done
+
+          if [ -z "$BEARER_TOKEN" ]; then
+            echo "Login gagal setelah ${ATTEMPT} percobaan!"
+            exit 1
+          fi
+
+          echo "Login berhasil! Mulai hit /googlenews/trends..."
+
+          QUERY_STRING=$(jq -rn \
+            --arg mode "${GN_MODE:-top}" \
+            --arg topic "${GN_TOPIC:-}" \
+            --arg q "${GN_QUERY:-}" \
+            --arg hl "${GN_HL:-id}" \
+            --arg gl "${GN_GL:-ID}" \
+            --arg limit "${GN_LIMIT:-20}" \
+            --arg top_n "${GN_TOP_N_TRENDS:-5}" \
+            --arg apt "${GN_ARTICLES_PER_TREND:-5}" \
+            --arg when "${GN_WHEN:-}" \
+            '([
+              "mode=\($mode | @uri)",
+              "hl=\($hl | @uri)",
+              "gl=\($gl | @uri)",
+              "limit=\($limit | @uri)",
+              "top_n_trends=\($top_n | @uri)",
+              "articles_per_trend=\($apt | @uri)"
+            ]
+            + (if $topic != "" then ["topic=\($topic | @uri)"] else [] end)
+            + (if $q != "" then ["query=\($q | @uri)"] else [] end)
+            + (if $when != "" then ["when=\($when | @uri)"] else [] end)) | join("&")')
+
+          URL="https://scraping-monitoring.onrender.com/googlenews/trends?${QUERY_STRING}"
+
+          SCRAPE_RESPONSE=$(curl --fail-with-body -sS --max-time 300 -X POST "$URL" \
+            -H "Authorization: Bearer $BEARER_TOKEN")
+
+          echo "=== HASIL SCRAPING GOOGLE NEWS TRENDS ==="
+          echo "$SCRAPE_RESPONSE" | jq '{
+            mode,
+            hl,
+            gl,
+            queries,
+            total_articles,
+            total_cleaned_articles,
+            sample_articles: ((.articles // [])[0:3] | map({article_id, topic_or_query, source, title, published_at}))
+          }'
